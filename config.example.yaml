@@ -1,0 +1,84 @@
+# HostLens v2 Configuration Example
+# Copy to config.yaml and adjust for your environment.
+
+# HTTP server bind address (use 0.0.0.0:28090 only behind a firewall or with api_token enabled)
+bind_addr: "127.0.0.1:28090"
+
+# Unique node identifier for this host in single-node or Hub/Agent mode
+node_id: "local"
+
+# Optional API authentication token. Leave empty or null to disable token auth.
+# When set, clients must supply X-API-Token or Authorization: Bearer <token>.
+api_token: null
+
+# Persistent state directory (SQLite WAL DB, FIM/SUID baselines, backups)
+data_dir: "/var/lib/hostlens"
+
+# Isolated sandbox directory for safe attack simulation and remediation drills
+sandbox_dir: "/var/lib/hostlens/sandbox"
+
+# Background collection & security scan intervals (seconds)
+metrics_interval_sec: 5
+security_scan_interval_sec: 300
+metrics_retention_hours: 24
+
+# Path to hot-reloadable YAML detection ruleset (falls back to embedded rules if omitted/absent)
+rules_path: "rules/builtin_rules.yaml"
+
+# Enable Linux inotify real-time File Integrity Monitoring daemon
+enable_inotify_fim: true
+
+# Optional HTTP endpoints to health-probe from this host (disabled when empty)
+monitored_endpoints: []
+# Example:
+# monitored_endpoints:
+#   - name: "Internal API Gateway"
+#     url: "http://127.0.0.1:8080/health"
+#     timeout_ms: 2000
+
+# Systemd services to track in the overview panel
+monitored_services:
+  - "sshd"
+  - "firewalld"
+  - "crond"
+  - "rsyslog"
+
+# IP addresses protected from automated firewall blocking (local NIC IPs & default gateway are also auto-protected)
+protected_ips:
+  - "127.0.0.1"
+  - "::1"
+
+# Authorized interactive login accounts excluded from baseline user drift alerts
+protected_users:
+  - "root"
+
+# Files monitored by both SHA-256 baseline scans and real-time inotify FIM
+fim_paths:
+  - "/etc/passwd"
+  - "/etc/shadow"
+  - "/etc/group"
+  - "/etc/sudoers"
+  - "/etc/ssh/sshd_config"
+  - "/etc/crontab"
+
+# Resource & intrusion alert thresholds
+thresholds:
+  cpu_warn: 75.0
+  cpu_crit: 90.0
+  mem_warn: 80.0
+  mem_crit: 92.0
+  disk_warn: 80.0
+  disk_crit: 92.0
+  ssh_fail_threshold: 5
+
+# Optional multi-channel Webhook alert targets (generic / feishu / dingtalk / wecom / discord / telegram)
+webhooks: []
+# Example:
+# webhooks:
+#   - id: "ops-feishu"
+#     name: "Security Ops Group"
+#     channel: "feishu"
+#     url: "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_ME"
+#     enabled: false
+#     min_severity: "high"
+#     cooldown_sec: 300

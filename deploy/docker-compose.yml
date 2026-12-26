@@ -1,0 +1,77 @@
+# HostLens v2 Docker Compose deployment for host-level observability and HIDS.
+#
+# Usage:
+#   cp ../config.example.yaml ./config.yaml
+#   # Recommended: set a strong `api_token` in ./config.yaml before exposing port 28090.
+#   docker compose -f deploy/docker-compose.yml up -d --build
+
+services:
+  hostlens:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: hostlens:latest
+    container_name: hostlens
+    restart: unless-stopped
+    # Host PID and network namespaces allow zero-subprocess /proc & /proc/net inspection.
+    pid: host
+    network_mode: host
+    # Required for reading /proc/<pid>/fd socket links and host logs.
+    # Add NET_ADMIN if you want active firewall remediation from inside the container.
+    cap_add:
+      - SYS_PTRACE
+      - DAC_READ_SEARCH
+    volumes:
+      - hostlens-data:/var/lib/hostlens
+      - ../config.example.yaml:/etc/hostlens/config.yaml:ro
+      - ../rules/builtin_rules.yaml:/etc/hostlens/rules/builtin_rules.yaml:ro
+      # Read-only host security telemetry sources
+      - /var/log:/var/log:ro
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/shadow:/etc/shadow:ro
+      - /etc/crontab:/etc/crontab:ro
+      - /etc/cron.d:/etc/cron.d:ro
+      - /etc/sudoers.d:/etc/sudoers.d:ro
+    command:
+      - serve
+      - --config
+      - /etc/hostlens/config.yaml
+      - --bind
+      - 127.0.0.1:28090
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  # Optional remote edge agent example (enable via: docker compose --profile agent up -d)
+  hostlens-agent:
+    image: hostlens:latest
+    container_name: hostlens-agent
+    profiles:
+      - agent
+    restart: unless-stopped
+    pid: host
+    network_mode: host
+    cap_add:
+      - SYS_PTRACE
+      - DAC_READ_SEARCH
+    volumes:
+      - ../rules/builtin_rules.yaml:/etc/hostlens/rules/builtin_rules.yaml:ro
+      - /var/log:/var/log:ro
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/shadow:/etc/shadow:ro
+    command:
+      - agent
+      - --hub
+      - http://127.0.0.1:28090
+      - --node-id
+      - edge-node-01
+      - --interval
+      - "15"
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+
+volumes:
+  hostlens-data:

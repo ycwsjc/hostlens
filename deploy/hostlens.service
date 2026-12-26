@@ -1,0 +1,33 @@
+[Unit]
+Description=HostLens v2 Zero-Dependency Linux Security Monitor & HIDS
+Documentation=https://github.com/ycwsjc/hostlens
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Root privileges are required to inspect /proc/<pid>/fd socket inodes,
+# read /var/log/secure or /var/log/auth.log, watch system files via inotify,
+# and execute allowlisted firewall/remediation actions.
+User=root
+WorkingDirectory=/var/lib/hostlens
+ExecStart=/usr/local/bin/hostlens serve --config /etc/hostlens/config.yaml --bind 127.0.0.1:28090
+
+# Resilience & resource guardrails
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+# MemoryLimit works across systemd 219 (CentOS 7 / RHEL 7) through modern distros.
+# On cgroup v2 systems (systemd 240+), you may also use MemoryMax=128M.
+MemoryLimit=128M
+CPUQuota=50%
+
+# Baseline hardening compatible with HIDS inspection & active remediation
+PrivateTmp=false
+ProtectHome=read-only
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hostlens
+
+[Install]
+WantedBy=multi-user.target

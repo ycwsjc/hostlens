@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Frontend build outputs & node dependencies
+/web/node_modules
+/web/dist
+/web/.vite
+
+# Runtime data & local configs
+/data
+*.db
+*.db-wal
+*.db-shm
+config.yaml
+config.local.yaml
+.env
+.env.*
+
+# Editor & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

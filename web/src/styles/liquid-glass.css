@@ -1,0 +1,131 @@
+@layer reset, theme, base, astryx-base, astryx-theme, components, utilities;
+
+@import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+@import "@astryxdesign/core/reset.css" layer(reset);
+@import "@astryxdesign/core/astryx.css" layer(astryx-base);
+@import "@astryxdesign/theme-neutral/theme.css" layer(astryx-theme);
+
+:root {
+  color-scheme: light dark;
+  --hl-canvas: #f5f7fa;
+  --hl-sidebar-bg: rgba(248, 250, 252, 0.88);
+  --hl-panel-bg: #ffffff;
+  --hl-inset-bg: #f8fafc;
+  --hl-hover-bg: #f1f5f9;
+  --hl-border: #e2e8f0;
+  --hl-divider: #e8edf3;
+  --hl-text-primary: #0f172a;
+  --hl-text-secondary: #334155;
+  --hl-text-muted: #64748b;
+  --hl-accent: #2563eb;
+  --hl-accent-soft: rgba(37, 99, 235, 0.09);
+  --hl-track: #e2e8f0;
+  --hl-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+:root[data-theme="dark"],
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+  --hl-canvas: #0d1117;
+  --hl-sidebar-bg: rgba(18, 23, 31, 0.9);
+  --hl-panel-bg: #161b22;
+  --hl-inset-bg: #11161d;
+  --hl-hover-bg: rgba(148, 163, 184, 0.08);
+  --hl-border: #2a323f;
+  --hl-divider: #222936;
+  --hl-text-primary: #f0f6fc;
+  --hl-text-secondary: #c9d1d9;
+  --hl-text-muted: #8b949e;
+  --hl-accent: #3b82f6;
+  --hl-accent-soft: rgba(59, 130, 246, 0.16);
+  --hl-track: #262f3d;
+  --hl-shadow: none;
+}
+
+:root[data-theme="light"],
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+@layer base {
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-size: 14px;
+    line-height: 1.6;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+      "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: var(--hl-text-primary);
+    background-color: var(--hl-canvas);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hl-sidebar {
+  background: var(--hl-sidebar-bg);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border-right: 1px solid var(--hl-border);
+}
+
+/* 单层扁平企业控制台卡片，绝不套娃 */
+.hl-panel {
+  background: var(--hl-panel-bg);
+  border: 1px solid var(--hl-border);
+  border-radius: 12px;
+  box-shadow: var(--hl-shadow);
+}
+
+/* 抽屉与模态面板 */
+.hl-overlay-panel {
+  background: var(--hl-panel-bg);
+  border-color: var(--hl-border);
+  box-shadow: 0 20px 50px -16px rgba(15, 23, 42, 0.25);
+}
+
+/* 仅用于代码、哈希对比、证据网格与进程树等只读终端块 */
+.hl-inset {
+  background: var(--hl-inset-bg);
+  border: 1px solid var(--hl-border);
+  border-radius: 8px;
+}
+
+.hl-border {
+  border-color: var(--hl-border);
+}
+
+.hl-divider,
+.hl-divider > * {
+  border-color: var(--hl-divider) !important;
+}
+
+.hl-row-hover:hover {
+  background: var(--hl-hover-bg);
+}
+
+.hl-text-primary {
+  color: var(--hl-text-primary);
+}
+
+.hl-text-secondary {
+  color: var(--hl-text-secondary);
+}
+
+.hl-text-muted {
+  color: var(--hl-text-muted);
+}
+
+.hl-mono {
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo,
+    Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+.hl-track {
+  background: var(--hl-track);
+}

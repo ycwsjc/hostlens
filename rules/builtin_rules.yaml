@@ -1,0 +1,277 @@
+# HostLens v2 Built-in HIDS Detection Rules (YAML)
+# Supports hot-reloading without restarting the service.
+
+version: "2.0.0"
+name: "HostLens Built-in HIDS Ruleset"
+description: "Default detection signatures for SSH brute-force, reverse shells, cron persistence, suspicious SSH keys, masqueraded processes, dangerous sudoers rules, and FIM baselines."
+updated_at: "2026-01-01T00:00:00Z"
+
+ssh_failure_patterns:
+  - id: "ssh-failed-password"
+    name: "SSH 密码认证失败"
+    category: "ssh_brute_force"
+    severity: "high"
+    pattern: 'Failed password for (?:invalid user )?(?P<user>\S+) from (?P<ip>\d{1,3}(?:\.\d{1,3}){3})'
+    description: "匹配 sshd 记录的密码认证失败事件并提取来源 IP 与目标用户名。"
+    enabled: true
+    tags: ["ssh", "auth", "brute-force"]
+
+  - id: "ssh-invalid-user"
+    name: "SSH 无效用户名枚举"
+    category: "ssh_brute_force"
+    severity: "high"
+    pattern: 'Invalid user (?P<user>\S+) from (?P<ip>\d{1,3}(?:\.\d{1,3}){3})'
+    description: "匹配针对不存在系统账号的 SSH 登录枚举行为。"
+    enabled: true
+    tags: ["ssh", "auth", "enumeration"]
+
+  - id: "ssh-failed-publickey"
+    name: "SSH 公钥认证失败"
+    category: "ssh_brute_force"
+    severity: "medium"
+    pattern: 'Failed publickey for (?:invalid user )?(?P<user>\S+) from (?P<ip>\d{1,3}(?:\.\d{1,3}){3})'
+    description: "匹配反复尝试未授权 SSH 公钥认证的行为。"
+    enabled: true
+    tags: ["ssh", "auth", "publickey"]
+
+  - id: "ssh-max-auth-attempts"
+    name: "SSH 超过最大认证尝试次数"
+    category: "ssh_brute_force"
+    severity: "critical"
+    pattern: 'maximum authentication attempts exceeded for (?:invalid user )?(?P<user>\S+) from (?P<ip>\d{1,3}(?:\.\d{1,3}){3})'
+    description: "匹配单次连接触发 sshd 最大认证尝试上限的高危爆破特征。"
+    enabled: true
+    tags: ["ssh", "auth", "brute-force"]
+
+reverse_shell_patterns:
+  - id: "revshell-dev-tcp"
+    name: "Bash /dev/tcp 或 /dev/udp 反弹 Shell"
+    category: "reverse_shell"
+    severity: "critical"
+    pattern: '/dev/(?:tcp|udp)/[^\s/]+/\d+'
+    description: "检测通过 Bash 内置网络伪设备建立交互式反弹 Shell 的命令行载荷。"
+    enabled: true
+    tags: ["reverse-shell", "bash", "network"]
+
+  - id: "revshell-netcat-exec"
+    name: "Netcat / Ncat 远程命令绑定"
+    category: "reverse_shell"
+    severity: "critical"
+    pattern: '\b(?:nc|ncat|netcat)\b.*\s-(?:e|c)\s'
+    description: "检测 nc/ncat 使用 -e 或 -c 参数直接暴露 Shell 的远控载荷。"
+    enabled: true
+    tags: ["reverse-shell", "netcat"]
+
+  - id: "revshell-socat-exec"
+    name: "Socat 管道执行反弹 Shell"
+    category: "reverse_shell"
+    severity: "critical"
+    pattern: '\bsocat\b.*(?i:exec:)'
+    description: "检测 socat 通过 EXEC 指令转发交互式终端的载荷。"
+    enabled: true
+    tags: ["reverse-shell", "socat"]
+
+  - id: "revshell-python-socket"
+    name: "Python Socket 反弹 Shell"
+    category: "reverse_shell"
+    severity: "critical"
+    pattern: '\bpython[0-9.]*\b.*(?:socket.*(?:pty|dup2|subprocess|os\.system).*connect|socket.*connect.*(?:pty|dup2|subprocess|os\.system))'
+    description: "检测 Python 单行脚本连接远端并绑定 pty/subprocess 的反弹 Shell。"
+    enabled: true
+    tags: ["reverse-shell", "python"]
+
+  - id: "revshell-script-socket"
+    name: "Perl / Ruby / PHP Socket 反弹 Shell"
+    category: "reverse_shell"
+    severity: "critical"
+    pattern: '\b(?:perl|ruby|php)\b.*(?:socket|TCPSocket|fsockopen).*(?:exec|system|/bin/(?:ba)?sh)'
+    description: "检测脚本语言调用套接字并启动系统 Shell 的远控载荷。"
+    enabled: true
+    tags: ["reverse-shell", "scripting"]
+
+  - id: "revshell-mkfifo-pipe"
+    name: "命名管道 mkfifo 反弹 Shell"
+    category: "reverse_shell"
+    severity: "critical"
+    pattern: '\bmkfifo\s+/(?:tmp|var/tmp|dev/shm)/\S+.*(?:\bnc\b|\bncat\b|\btelnet\b)'
+    description: "检测通过临时命名管道与 nc/telnet 组合实现的无 -e 反弹 Shell。"
+    enabled: true
+    tags: ["reverse-shell", "mkfifo"]
+
+  - id: "revshell-sandbox-drill"
+    name: "沙箱演练反弹 Shell 标识"
+    category: "reverse_shell"
+    severity: "critical"
+    pattern: 'hostlens_demo_revshell'
+    description: "匹配 HostLens 内置安全沙箱演练生成的受控反弹 Shell 测试进程。"
+    enabled: true
+    tags: ["reverse-shell", "sandbox-drill"]
+
+cron_persistence_patterns:
+  - id: "cron-download-exec"
+    name: "计划任务远程下载并管道执行脚本"
+    category: "cron_persistence"
+    severity: "critical"
+    pattern: '(?i)\b(?:curl|wget)\b[^#\n]*\|\s*(?:ba)?sh\b'
+    description: "检测 cron 中使用 curl/wget 下载未知载荷并直接管道交由 sh/bash 执行的持久化后门。"
+    enabled: true
+    tags: ["cron", "persistence", "dropper"]
+
+  - id: "cron-interactive-bash-net"
+    name: "计划任务交互式 Bash 网络反弹"
+    category: "cron_persistence"
+    severity: "critical"
+    pattern: 'bash\s+-i|/dev/(?:tcp|udp)/'
+    description: "检测 cron 任务周期性发起交互式反弹 Shell 连接。"
+    enabled: true
+    tags: ["cron", "persistence", "reverse-shell"]
+
+  - id: "cron-netcat-socat"
+    name: "计划任务调用 Netcat / Socat"
+    category: "cron_persistence"
+    severity: "high"
+    pattern: '\b(?:nc|ncat|netcat|socat)\b\s+'
+    description: "检测 cron 中通过 nc/ncat/socat 维持隐蔽后门通道。"
+    enabled: true
+    tags: ["cron", "persistence", "network"]
+
+  - id: "cron-base64-decode"
+    name: "计划任务 Base64 混淆解码执行"
+    category: "cron_persistence"
+    severity: "high"
+    pattern: '\bbase64\s+(?:-d|--decode)\b'
+    description: "检测 cron 中使用 base64 解码隐藏恶意命令的持久化手法。"
+    enabled: true
+    tags: ["cron", "persistence", "obfuscation"]
+
+  - id: "cron-python-socket"
+    name: "计划任务 Python 套接字远控"
+    category: "cron_persistence"
+    severity: "high"
+    pattern: '\bpython[0-9.]*\b.*socket'
+    description: "检测 cron 中周期性拉起 Python 套接字连接脚本。"
+    enabled: true
+    tags: ["cron", "persistence", "python"]
+
+  - id: "cron-temp-dir-exec"
+    name: "计划任务执行高危临时目录载荷"
+    category: "cron_persistence"
+    severity: "high"
+    pattern: '(?:^|[\s;|&])(?:/tmp/|/var/tmp/|/dev/shm/)[^\s#]+'
+    description: "检测 cron 直接执行位于 /tmp、/var/tmp 或 /dev/shm 中的可疑二进制或脚本。"
+    enabled: true
+    tags: ["cron", "persistence", "temp-exec"]
+
+  - id: "cron-sandbox-drill"
+    name: "计划任务沙箱演练标识"
+    category: "cron_persistence"
+    severity: "high"
+    pattern: 'hostlens_demo'
+    description: "匹配 HostLens 安全沙箱演练创建的受控持久化测试规则。"
+    enabled: true
+    tags: ["cron", "sandbox-drill"]
+
+suspicious_ssh_key_patterns:
+  - id: "sshkey-untrusted-comment"
+    name: "可疑 SSH 公钥备注关键字"
+    category: "suspicious_ssh_key"
+    severity: "high"
+    pattern: '(?i)(?:backdoor|hostlens-demo-untrusted|hacker|attacker|rootkit|pwned)'
+    description: "检测 authorized_keys 中包含明显恶意或演练后门标记的公钥注释。"
+    enabled: true
+    tags: ["ssh-key", "backdoor"]
+
+  - id: "sshkey-malicious-command-option"
+    name: "SSH 公钥强制命令注入"
+    category: "suspicious_ssh_key"
+    severity: "critical"
+    pattern: '(?i)command="[^"]*(?:/dev/(?:tcp|udp)/|(?:curl|wget)[^"]*\|[^"]*(?:ba)?sh|\bnc\s+-e)'
+    description: "检测 authorized_keys 中滥用 command= 选项触发恶意载荷的持久化后门。"
+    enabled: true
+    tags: ["ssh-key", "persistence"]
+
+malicious_process_patterns:
+  - id: "proc-kernel-masquerade"
+    name: "用户态进程伪装内核线程名"
+    category: "malicious_process"
+    severity: "critical"
+    pattern: '^\[[^\]]+\]$'
+    description: "当进程存在有效 /proc/<pid>/exe 且命令行被方括号包裹时，判定为用户态伪装内核线程。"
+    enabled: true
+    tags: ["process", "masquerade"]
+
+  - id: "proc-cryptominer-signature"
+    name: "常见挖矿木马进程特征"
+    category: "malicious_process"
+    severity: "critical"
+    pattern: '(?i)\b(?:xmrig|minerd|cpuminer|ethminer|kdevtmpfsi|kinsing|stratum\+tcp://)\b'
+    description: "检测常见恶意挖矿程序名或矿池协议参数。"
+    enabled: true
+    tags: ["process", "cryptominer"]
+
+  - id: "proc-ld-preload-temp"
+    name: "高危临时目录 LD_PRELOAD 注入"
+    category: "malicious_process"
+    severity: "critical"
+    pattern: 'LD_PRELOAD=/(?:tmp|var/tmp|dev/shm)/'
+    description: "检测命令行尝试通过临时目录共享库进行 LD_PRELOAD 劫持。"
+    enabled: true
+    tags: ["process", "hijack"]
+
+  - id: "proc-sandbox-hidden-drill"
+    name: "沙箱演练隐藏伪装进程标识"
+    category: "malicious_process"
+    severity: "critical"
+    pattern: 'hostlens_demo_hidden'
+    description: "匹配 HostLens 内置安全演练创建的伪装进程测试载荷。"
+    enabled: true
+    tags: ["process", "sandbox-drill"]
+
+sudoers_danger_patterns:
+  - id: "sudoers-nopasswd-all"
+    name: "无密码全权限 sudoers 提权规则"
+    category: "privilege_escalation"
+    severity: "high"
+    pattern: '^\s*[^#\s].*NOPASSWD:\s*ALL\b'
+    description: "检测 /etc/sudoers.d/ 中允许免密执行任意 root 命令的高危授权。"
+    enabled: true
+    tags: ["sudoers", "privilege-escalation"]
+
+  - id: "sudoers-nopasswd-shell"
+    name: "无密码直通 root Shell 的 sudoers 规则"
+    category: "privilege_escalation"
+    severity: "high"
+    pattern: '^\s*[^#\s].*NOPASSWD:.*(?:/bin/sh|/bin/bash|/usr/bin/su|/bin/su)\b'
+    description: "检测免密直接执行交互式 Shell 或 su 的提权配置。"
+    enabled: true
+    tags: ["sudoers", "privilege-escalation"]
+
+high_risk_temp_dirs:
+  - "/tmp/"
+  - "/var/tmp/"
+  - "/dev/shm/"
+
+interactive_shells:
+  - "bash"
+  - "sh"
+  - "dash"
+  - "zsh"
+  - "ksh"
+  - "ash"
+  - "nc"
+  - "ncat"
+  - "netcat"
+  - "socat"
+  - "python"
+  - "python3"
+  - "perl"
+  - "ruby"
+  - "php"
+
+default_fim_paths:
+  - "/etc/passwd"
+  - "/etc/shadow"
+  - "/etc/group"
+  - "/etc/sudoers"
+  - "/etc/ssh/sshd_config"
+  - "/etc/crontab"
