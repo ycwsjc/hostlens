@@ -153,6 +153,18 @@ pub struct HostLensConfig {
     pub node_id: String,
     #[serde(default)]
     pub api_token: Option<String>,
+    /// Allow Webhook delivery to private, loopback, link-local, or cloud metadata IPs.
+    /// Defaults to `false` (strict SSRF protection).
+    #[serde(default)]
+    pub allow_private_webhooks: bool,
+    /// Enable sandbox attack simulation and stress drill HTTP endpoints (`/api/demo/*`).
+    /// Defaults to `false` for production safety.
+    #[serde(default)]
+    pub enable_demo_endpoints: bool,
+    /// Trust `X-Forwarded-For` proxy headers when resolving client IP for rate limiting & audit logs.
+    /// Defaults to `false` (use real TCP peer `ConnectInfo` address only).
+    #[serde(default)]
+    pub trust_proxy_headers: bool,
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
     #[serde(default = "default_sandbox_dir")]
@@ -189,6 +201,9 @@ impl Default for HostLensConfig {
             bind_addr: default_bind_addr(),
             node_id: default_node_id(),
             api_token: None,
+            allow_private_webhooks: false,
+            enable_demo_endpoints: false,
+            trust_proxy_headers: false,
             data_dir: default_data_dir(),
             sandbox_dir: default_sandbox_dir(),
             metrics_interval_sec: default_metrics_interval(),

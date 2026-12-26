@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use tracing::{info, warn};
+use url::{Host, Url};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -39,9 +41,10 @@ pub struct WebhookDeliveryResult {
 }
 
 /// Pure-Rust (`ureq` + `rustls`, zero OpenSSL) multi-channel Webhook alert dispatcher
-/// with severity filtering and per-target cooldown storm suppression.
+/// with severity filtering, per-target cooldown storm suppression, and SSRF defense-in-depth.
 pub struct WebhookDispatcher {
     cooldowns: Mutex<HashMap<(String, String), Instant>>,
+    allow_private_webhooks: bool,
 }
 
 impl Default for WebhookDispatcher {
@@ -52,8 +55,13 @@ impl Default for WebhookDispatcher {
 
 impl WebhookDispatcher {
     pub fn new() -> Self {
+        Self::with_allow_private(false)
+    }
+
+    pub fn with_allow_private(allow_private_webhooks: bool) -> Self {
         Self {
             cooldowns: Mutex::new(HashMap::new()),
+            allow_private_webhooks,
         }
     }
 
@@ -95,9 +103,10 @@ impl WebhookDispatcher {
             return;
         }
 
+        let allow_private = self.allow_private_webhooks;
         tokio::task::spawn_blocking(move || {
             for target in eligible {
-                let res = send_webhook_blocking(&target, &alert);
+                let res = send_webhook_blocking(&target, &alert, allow_private);
                 if res.ok {
                     info!(
                         webhook_id = %target.id,
@@ -139,7 +148,8 @@ impl WebhookDispatcher {
             timestamp: now_iso(),
         };
 
-        tokio::task::spawn_blocking(move || send_webhook_blocking(&target, &alert))
+        let allow_private = self.allow_private_webhooks;
+        tokio::task::spawn_blocking(move || send_webhook_blocking(&target, &alert, allow_private))
             .await
             .unwrap_or_else(|e| WebhookDeliveryResult {
                 ok: false,
@@ -148,6 +158,136 @@ impl WebhookDispatcher {
                 message: format!("内部调度错误: {e}"),
             })
     }
+}
+
+/// Return `true` if an IPv4 address belongs to a loopback, private, link-local / cloud metadata,
+/// CGNAT, unspecified (`0.0.0.0/8`), multicast, or broadcast range blocked by default SSRF rules.
+pub fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10
+    let is_this_net = octets[0] == 0; // 0.0.0.0/8
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || is_cgnat
+        || is_this_net
+}
+
+/// Return `true` if an IPv6 address (including IPv4-mapped `::ffff:a.b.c.d`) belongs to a
+/// loopback, unique-local (`fc00::/7`), link-local (`fe80::/10`), unspecified (`::`), or
+/// multicast range blocked by default SSRF rules.
+pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+/// Return `true` if `ip` must be rejected by SSRF protection when `allow_private_webhooks == false`.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+/// Static URL validation (without DNS resolution) suitable for config save-time checks.
+/// Always enforces `http`/`https` scheme and rejects literal private/loopback/metadata IPs
+/// and `localhost` when `allow_private == false`.
+pub fn validate_webhook_url_static(raw_url: &str, allow_private: bool) -> Result<Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Webhook URL 格式无效: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(format!(
+                "Webhook URL 协议不被允许 ({scheme}://)，仅支持 http:// 或 https://"
+            ));
+        }
+    }
+
+    let host = parsed
+        .host()
+        .ok_or_else(|| "Webhook URL 缺少有效的主机名".to_string())?;
+    let _port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "Webhook URL 缺少有效端口".to_string())?;
+
+    if !allow_private {
+        match host {
+            Host::Ipv4(v4) => {
+                if is_blocked_ipv4(v4) {
+                    return Err(format!(
+                        "SSRF 防护已拦截目标地址 ({v4})：禁止访问回环、内网、云元数据或保留网段"
+                    ));
+                }
+            }
+            Host::Ipv6(v6) => {
+                if is_blocked_ipv6(v6) {
+                    return Err(format!(
+                        "SSRF 防护已拦截目标地址 ({v6})：禁止访问回环、内网、链路本地或保留网段"
+                    ));
+                }
+            }
+            Host::Domain(domain) => {
+                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                if lower == "localhost" || lower.ends_with(".localhost") {
+                    return Err(format!(
+                        "SSRF 防护已拦截本地主机目标 ({domain})：请启用 allow_private_webhooks 或使用公网地址"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Full pre-flight SSRF URL validation: checks scheme (`http`/`https` only), parses host,
+/// resolves ALL target socket addresses via `std::net::ToSocketAddrs`, and rejects any
+/// loopback, private, link-local/metadata, CGNAT, unspecified, or multicast IP unless
+/// `allow_private == true`.
+pub fn validate_webhook_url(raw_url: &str, allow_private: bool) -> Result<(), String> {
+    let parsed = validate_webhook_url_static(raw_url, allow_private)?;
+    if allow_private {
+        return Ok(());
+    }
+
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| "Webhook URL 缺少有效主机名".to_string())?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "Webhook URL 缺少有效端口".to_string())?;
+
+    // Strip IPv6 brackets when passing host to ToSocketAddrs
+    let host_clean = host_str.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<_> = (host_clean, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Webhook 目标主机 DNS 解析失败 ({host_str}): {e}"))?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(format!("Webhook 目标主机未解析到任何 IP 地址 ({host_str})"));
+    }
+
+    for sock in addrs {
+        if is_blocked_ip(sock.ip()) {
+            return Err(format!(
+                "SSRF 防护已拦截目标解析地址 ({} -> {})：禁止访问回环、私网、云元数据、CGNAT 或组播地址",
+                host_str,
+                sock.ip()
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Build the target URL, JSON payload, and optional extra headers for any of the 6 supported channels.
@@ -340,19 +480,36 @@ pub fn build_channel_request(
     (url, payload, headers)
 }
 
-fn send_webhook_blocking(target: &WebhookTarget, alert: &WebhookAlert) -> WebhookDeliveryResult {
+fn send_webhook_blocking(
+    target: &WebhookTarget,
+    alert: &WebhookAlert,
+    allow_private: bool,
+) -> WebhookDeliveryResult {
     let url_trimmed = target.url.trim();
-    if !(url_trimmed.starts_with("http://") || url_trimmed.starts_with("https://")) {
+    if let Err(reason) = validate_webhook_url(url_trimmed, allow_private) {
         return WebhookDeliveryResult {
             ok: false,
             status_code: None,
             latency_ms: 0,
-            message: "Webhook URL 格式无效，仅支持 http:// 或 https://".to_string(),
+            message: reason,
         };
     }
 
     let (final_url, payload, extra_headers) = build_channel_request(target, alert);
+    if final_url != url_trimmed {
+        if let Err(reason) = validate_webhook_url(&final_url, allow_private) {
+            return WebhookDeliveryResult {
+                ok: false,
+                status_code: None,
+                latency_ms: 0,
+                message: reason,
+            };
+        }
+    }
+
+    // Disable automatic HTTP redirects so a public endpoint cannot 302-redirect into internal IPs.
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
         .build();
@@ -523,5 +680,64 @@ mod tests {
             ..target
         };
         assert!(!dispatcher.should_dispatch(&disabled, &sample_alert(Severity::Critical)));
+    }
+
+    #[test]
+    fn ssrf_protection_blocks_metadata_loopback_private_cgnat_multicast_and_non_http() {
+        let blocked_urls = [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/hook",
+            "http://127.10.20.30/hook",
+            "http://[::1]:8080/hook",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.100/internal",
+            "http://100.64.0.1/cgnat",
+            "http://0.0.0.0/zero",
+            "http://224.0.0.1/multicast",
+            "http://[fc00::1]/ula",
+            "http://[fe80::1]/link-local",
+            "http://[::]/unspecified",
+            "http://localhost:28090/api/health",
+            "file:///etc/passwd",
+            "ftp://93.184.216.34/file",
+            "gopher://127.0.0.1:6379/_INFO",
+        ];
+
+        for url in blocked_urls {
+            assert!(
+                validate_webhook_url(url, false).is_err(),
+                "SSRF guard should have blocked {url}"
+            );
+        }
+
+        // Public literal IPv4 passes SSRF validation when allow_private == false
+        assert!(validate_webhook_url("https://93.184.216.34/webhook", false).is_ok());
+
+        // Non-http(s) scheme is ALWAYS blocked even when allow_private == true
+        assert!(validate_webhook_url("file:///etc/passwd", true).is_err());
+
+        // Private/loopback URL is permitted when operator explicitly sets allow_private == true
+        assert!(validate_webhook_url("http://10.0.0.1:9000/hook", true).is_ok());
+        assert!(validate_webhook_url("http://127.0.0.1:9000/hook", true).is_ok());
+
+        // End-to-end send_webhook_blocking short-circuits SSRF targets before touching network
+        let target = WebhookTarget {
+            id: "ssrf-test".into(),
+            name: "SSRF".into(),
+            channel: WebhookChannel::Generic,
+            url: "http://169.254.169.254/latest/meta-data/".into(),
+            enabled: true,
+            min_severity: Severity::Info,
+            cooldown_sec: 0,
+            secret: None,
+            chat_id: None,
+        };
+        let res = send_webhook_blocking(&target, &sample_alert(Severity::High), false);
+        assert!(!res.ok);
+        assert!(res.status_code.is_none());
+        assert!(res.message.contains("SSRF"));
     }
 }

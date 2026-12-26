@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use notify::event::{CreateKind, MetadataKind, ModifyKind, RemoveKind, RenameMode};
+use notify::event::{
+    AccessKind, AccessMode, CreateKind, MetadataKind, ModifyKind, RemoveKind, RenameMode,
+};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
@@ -283,7 +285,8 @@ pub fn start_fim_watcher(
         target_set.insert(key);
         if let Some(parent) = path.parent() {
             if parent.exists() {
-                parent_dirs.insert(parent.to_path_buf());
+                parent_dirs
+                    .insert(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
             }
         }
     }
@@ -293,7 +296,8 @@ pub fn start_fim_watcher(
         baseline_map.insert(key, entry.clone());
         if let Some(parent) = entry.path.parent() {
             if parent.exists() {
-                parent_dirs.insert(parent.to_path_buf());
+                parent_dirs
+                    .insert(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
             }
         }
     }
@@ -451,11 +455,14 @@ pub fn start_fim_watcher(
 }
 
 /// Map a `notify::EventKind` into the canonical HostLens FIM event kind string.
+/// Covers direct writes, `IN_CLOSE_WRITE`, metadata/permission changes, deletions,
+/// creations, and atomic rename replacements (`passwd`/`usermod`/`vim`).
 pub fn classify_notify_kind(kind: &EventKind) -> Option<&'static str> {
     match kind {
         EventKind::Modify(ModifyKind::Data(_))
         | EventKind::Modify(ModifyKind::Any)
-        | EventKind::Modify(ModifyKind::Other) => Some("MODIFY"),
+        | EventKind::Modify(ModifyKind::Other)
+        | EventKind::Access(AccessKind::Close(AccessMode::Write)) => Some("MODIFY"),
         EventKind::Modify(ModifyKind::Metadata(MetadataKind::Permissions))
         | EventKind::Modify(ModifyKind::Metadata(MetadataKind::Ownership))
         | EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))

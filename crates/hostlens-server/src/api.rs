@@ -3,10 +3,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, FromRequestParts, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Query, Request, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{Extensions, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -25,7 +25,12 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::embed;
 use crate::report;
-use crate::state::AppState;
+use crate::state::{AppState, IngestError, SSE_TICKET_TTL_SECS};
+use crate::webhooks::validate_webhook_url_static;
+
+const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'";
+const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
 
 const ALLOWED_REMEDIATION_ACTIONS: &[&str] = &[
     "block_ip",
@@ -45,6 +50,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let api_routes = Router::new()
         .route("/api/health", get(health))
         .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/sse-ticket", post(issue_sse_ticket))
         .route("/api/nodes", get(list_nodes))
         .route("/api/nodes/ingest", post(ingest_node))
         .route("/api/metrics/latest", get(latest_metrics))
@@ -72,42 +78,67 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .fallback(embed::serve_spa)
         .with_state(Arc::clone(&state));
 
-    api_routes.layer(middleware::from_fn_with_state(state, security_middleware))
+    api_routes
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(state, security_middleware))
 }
 
-/// Optional client IP extractor that works both behind real TCP listeners and in `oneshot` tests.
-struct ClientIp(String);
-
-#[axum::async_trait]
-impl<S> FromRequestParts<S> for ClientIp
-where
-    S: Send + Sync,
-{
-    type Rejection = Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        if let Some(ConnectInfo(addr)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-            return Ok(Self(addr.ip().to_string()));
-        }
-        if let Some(fwd) = parts
-            .headers
+/// Resolve client IP securely: only reads `X-Forwarded-For` when `trust_proxy_headers` is
+/// explicitly enabled and the forwarded value parses as a valid IP address; otherwise uses
+/// only the real TCP peer address from `ConnectInfo<SocketAddr>`.
+fn resolve_client_ip(
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    trust_proxy_headers: bool,
+) -> String {
+    if trust_proxy_headers {
+        if let Some(fwd) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.split(',').next())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Ok(Self(fwd.to_string()));
+            if let Ok(ip) = fwd.parse::<IpAddr>() {
+                return ip.to_string();
+            }
         }
-        Ok(Self("127.0.0.1".to_string()))
+    }
+    if let Some(ConnectInfo(addr)) = extensions.get::<ConnectInfo<SocketAddr>>() {
+        return addr.ip().to_string();
+    }
+    "127.0.0.1".to_string()
+}
+
+/// Client IP extractor honoring `trust_proxy_headers` config policy.
+struct ClientIp(String);
+
+#[axum::async_trait]
+impl FromRequestParts<Arc<AppState>> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(resolve_client_ip(
+            &parts.headers,
+            &parts.extensions,
+            state.config.trust_proxy_headers,
+        )))
     }
 }
 
 /// Unified security middleware:
-/// 1. Optional API Token enforcement (`X-API-Token` / `Authorization: Bearer` / `?token=` for SSE).
-/// 2. Strict CSRF header (`X-HostLens-Request: 1`) on all write requests (`POST`/`PUT`/`DELETE`),
-///    exempting remote Agent ingest requests carrying a valid configured API token.
-/// 3. Security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cache-Control`).
+/// 1. Per-IP sliding-window authentication brute-force rate limiting (10 failures / 60s -> 429).
+/// 2. Optional API Token enforcement (`X-API-Token` / `Authorization: Bearer`; SSE also accepts
+///    short-lived single-use `?ticket=` issued via `POST /api/auth/sse-ticket`; URL `?token=` is
+///    strictly forbidden to prevent credential leaks in proxy logs and browser history).
+/// 3. Double-layer CSRF defense on write requests (`POST`/`PUT`/`DELETE`):
+///    - Mandatory `X-HostLens-Request: 1` header (exempting token-authed remote Agent ingest).
+///    - Same-origin validation against `Host` whenever an `Origin` header is present.
+/// 4. Hardened HTTP response headers (`Content-Security-Policy`, `Permissions-Policy`,
+///    `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cache-Control`).
 async fn security_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -119,36 +150,55 @@ async fn security_middleware(
     let is_api = path == "/api" || path.starts_with("/api/");
 
     if is_api {
-        let expected_token = state.config.effective_api_token();
-        let provided_token = extract_api_token(
+        let client_ip = resolve_client_ip(
             req.headers(),
-            if path == "/api/events/stream" {
-                query.as_deref()
-            } else {
-                None
-            },
+            req.extensions(),
+            state.config.trust_proxy_headers,
         );
-        let token_valid = match (expected_token, provided_token.as_deref()) {
-            (Some(exp), Some(got)) => constant_time_eq(exp.as_bytes(), got.as_bytes()),
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-
+        let expected_token = state.config.effective_api_token();
         let auth_exempt =
             method == Method::GET && (path == "/api/health" || path == "/api/auth/status");
 
-        if expected_token.is_some() && !auth_exempt && !token_valid {
-            let mut resp = (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "ok": false,
-                    "error": "缺少或无效的 API Token（请提供 X-API-Token 或 Authorization: Bearer）",
-                    "message": "鉴权失败"
-                })),
-            )
-                .into_response();
-            apply_security_headers(&mut resp, true);
-            return resp;
+        let mut header_token_valid = expected_token.is_none();
+
+        if let Some(exp) = expected_token {
+            if !auth_exempt {
+                if let Some(retry_after) = state.auth_limiter.check_blocked(&client_ip) {
+                    return rate_limited_response(retry_after);
+                }
+
+                let provided_header = extract_api_token(req.headers());
+                header_token_valid = provided_header
+                    .as_deref()
+                    .is_some_and(|got| constant_time_eq(exp.as_bytes(), got.as_bytes()));
+
+                let sse_ticket_valid =
+                    if !header_token_valid && method == Method::GET && path == "/api/events/stream"
+                    {
+                        extract_query_param(query.as_deref(), "ticket")
+                            .as_deref()
+                            .is_some_and(|ticket| state.sse_tickets.consume(ticket))
+                    } else {
+                        false
+                    };
+
+                if !header_token_valid && !sse_ticket_valid {
+                    if let Some(retry_after) = state.auth_limiter.record_failure(&client_ip) {
+                        return rate_limited_response(retry_after);
+                    }
+                    let mut resp = (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "ok": false,
+                            "error": "缺少或无效的 API Token（请提供 X-API-Token / Authorization: Bearer，或为 SSE 申请一次性 ?ticket=）",
+                            "message": "鉴权失败"
+                        })),
+                    )
+                        .into_response();
+                    apply_security_headers(&mut resp, true);
+                    return resp;
+                }
+            }
         }
 
         let is_write = matches!(method, Method::POST | Method::PUT | Method::DELETE);
@@ -160,7 +210,7 @@ async fn security_middleware(
                 .is_some_and(|v| v.trim() == "1");
             // Remote Agent ingest with a valid configured X-API-Token / Bearer token is exempt from CSRF header.
             let is_token_authed_ingest =
-                path == "/api/nodes/ingest" && expected_token.is_some() && token_valid;
+                path == "/api/nodes/ingest" && expected_token.is_some() && header_token_valid;
 
             if !has_csrf_header && !is_token_authed_ingest {
                 let mut resp = (
@@ -175,12 +225,73 @@ async fn security_middleware(
                 apply_security_headers(&mut resp, true);
                 return resp;
             }
+
+            // Second CSRF defense layer: if Origin header is present, enforce strict same-origin with Host.
+            if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+                let origin_str = origin_val.to_str().unwrap_or("");
+                let host_str = req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .or_else(|| req.uri().authority().map(|a| a.as_str()));
+
+                if !is_same_origin(origin_str, host_str) {
+                    let mut resp = (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "ok": false,
+                            "error": "Origin 与 Host 不同源，写操作已被跨站请求防线拦截",
+                            "message": "跨站 Origin 校验失败"
+                        })),
+                    )
+                        .into_response();
+                    apply_security_headers(&mut resp, true);
+                    return resp;
+                }
+            }
         }
     }
 
     let mut resp = next.run(req).await;
     apply_security_headers(&mut resp, is_api);
     resp
+}
+
+fn rate_limited_response(retry_after_secs: u64) -> Response {
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "ok": false,
+            "error": format!("鉴权失败次数过多，已触发防爆破限流，请在 {retry_after_secs} 秒后重试"),
+            "message": "请求过于频繁，请稍后重试",
+            "retry_after_sec": retry_after_secs
+        })),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    apply_security_headers(&mut resp, true);
+    resp
+}
+
+fn is_same_origin(origin: &str, host: Option<&str>) -> bool {
+    let origin = origin.trim();
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let Ok(origin_url) = url::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(origin_url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Ok(host_url) = url::Url::parse(&format!("{}://{}", origin_url.scheme(), host)) else {
+        return false;
+    };
+    origin_url.host_str().map(str::to_ascii_lowercase)
+        == host_url.host_str().map(str::to_ascii_lowercase)
+        && origin_url.port_or_known_default() == host_url.port_or_known_default()
 }
 
 fn apply_security_headers(resp: &mut Response, is_api: bool) {
@@ -193,11 +304,19 @@ fn apply_security_headers(resp: &mut Response, is_api: bool) {
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
     );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static(PERMISSIONS_POLICY),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     if is_api {
-        headers.insert(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        );
         let is_sse = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -211,7 +330,9 @@ fn apply_security_headers(resp: &mut Response, is_api: bool) {
     }
 }
 
-fn extract_api_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+/// Extract API token strictly from HTTP headers (`X-API-Token` or `Authorization: Bearer`).
+/// Query-string `?token=` is intentionally NOT supported to avoid secret leaks in logs/history.
+fn extract_api_token(headers: &HeaderMap) -> Option<String> {
     if let Some(val) = headers
         .get("x-api-token")
         .and_then(|v| v.to_str().ok())
@@ -235,12 +356,15 @@ fn extract_api_token(headers: &HeaderMap, query: Option<&str>) -> Option<String>
             }
         }
     }
-    if let Some(qs) = query {
-        for pair in qs.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "token" && !v.is_empty() {
-                    return Some(percent_decode_simple(v));
-                }
+    None
+}
+
+fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let qs = query?;
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(percent_decode_simple(v));
             }
         }
     }
@@ -303,6 +427,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "inotify_watched_count": state.fim_watched_count(),
         "embedded_web": embed::has_embedded_frontend(),
         "auth_required": state.config.effective_api_token().is_some(),
+        "demo_endpoints_enabled": state.config.enable_demo_endpoints,
         "timestamp": now_unix(),
     }))
 }
@@ -312,13 +437,33 @@ async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let auth_required = expected.is_some();
     let authenticated = match expected {
         None => true,
-        Some(exp) => extract_api_token(&headers, None)
+        Some(exp) => extract_api_token(&headers)
             .is_some_and(|got| constant_time_eq(exp.as_bytes(), got.as_bytes())),
     };
     Json(json!({
         "auth_required": auth_required,
         "authenticated": authenticated,
     }))
+}
+
+async fn issue_sse_ticket(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ticket = state.sse_tickets.issue().map_err(|msg| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "ok": false,
+                "error": msg,
+                "message": "SSE 票据签发受限"
+            })),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "ticket": ticket,
+        "expires_in_sec": SSE_TICKET_TTL_SECS,
+    })))
 }
 
 async fn list_nodes(
@@ -345,7 +490,17 @@ async fn ingest_node(
     let node = tokio::task::spawn_blocking(move || st.ingest_remote_agent(payload, &addr))
         .await
         .map_err(|e| internal_err(anyhow::anyhow!(e)))?
-        .map_err(|e| bad_request(e.to_string()))?;
+        .map_err(|e| match e {
+            IngestError::InvalidNodeId(msg) => bad_request(msg),
+            IngestError::NodeLimitReached(_) => {
+                let msg = e.to_string();
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "ok": false, "error": msg, "message": msg })),
+                )
+            }
+            IngestError::Storage(err) => internal_err(err),
+        })?;
 
     Ok(Json(json!({
         "ok": true,
@@ -767,6 +922,14 @@ async fn update_webhooks(
         UpdateWebhooksPayload::List(webhooks) => webhooks,
     };
 
+    for wh in &list {
+        if let Err(reason) =
+            validate_webhook_url_static(&wh.url, state.config.allow_private_webhooks)
+        {
+            return Err(bad_request(reason));
+        }
+    }
+
     let saved = state
         .storage
         .save_webhooks(&list)
@@ -993,12 +1156,26 @@ struct StressPayload {
     duration: Option<u64>,
 }
 
+fn demo_disabled_err() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "ok": false,
+            "error": "高危攻防演练接口默认已关闭，如需使用请配置 enable_demo_endpoints: true 或以 `hostlens serve --enable-demo` 显式启动",
+            "message": "演示演练接口未启用（生产默认关闭）"
+        })),
+    )
+}
+
 async fn demo_stress(
     State(state): State<Arc<AppState>>,
     ClientIp(remote_addr): ClientIp,
     Query(q): Query<NodeQuery>,
     body: Option<Json<StressPayload>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.config.enable_demo_endpoints {
+        return Err(demo_disabled_err());
+    }
     let node_id = state.resolve_node_id(q.node_id.as_deref());
     if !state.is_local_node(&node_id) {
         return Err(bad_request("安全测试控制台仅作用于本机沙箱环境"));
@@ -1034,6 +1211,9 @@ async fn demo_simulate(
     ClientIp(remote_addr): ClientIp,
     Query(q): Query<NodeQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.config.enable_demo_endpoints {
+        return Err(demo_disabled_err());
+    }
     let node_id = state.resolve_node_id(q.node_id.as_deref());
     if !state.is_local_node(&node_id) {
         return Err(bad_request("安全模拟演练仅作用于本机沙箱环境"));
@@ -1071,6 +1251,9 @@ async fn demo_cleanup(
     ClientIp(remote_addr): ClientIp,
     Query(q): Query<NodeQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.config.enable_demo_endpoints {
+        return Err(demo_disabled_err());
+    }
     let node_id = state.resolve_node_id(q.node_id.as_deref());
     if !state.is_local_node(&node_id) {
         return Err(bad_request("演练清理仅作用于本机沙箱环境"));
@@ -1531,5 +1714,478 @@ mod tests {
         let second_text = String::from_utf8_lossy(&second_frame);
         assert!(second_text.contains("event: fim_realtime_alert"));
         assert!(second_text.contains("critical_app.conf"));
+    }
+
+    fn test_app_with_config(cfg: HostLensConfig) -> (Arc<AppState>, Router) {
+        let storage =
+            Arc::new(StorageManager::open_in_memory(cfg.thresholds.clone(), &[]).unwrap());
+        let rules = Arc::new(std::sync::RwLock::new(
+            RuleEngine::from_builtin().expect("builtin rules"),
+        ));
+        let engine = MockEngine::new();
+        let state = AppState::new(cfg, storage, rules, engine);
+        state.collect_local_metrics();
+        let router = build_router(Arc::clone(&state));
+        (state, router)
+    }
+
+    #[tokio::test]
+    async fn demo_endpoints_disabled_by_default_and_enabled_explicitly() {
+        // Default config has enable_demo_endpoints == false -> 403 on all 3 endpoints
+        let (_, app) = test_app_with_config(HostLensConfig::default());
+        for path in [
+            "/api/demo/simulate",
+            "/api/demo/cleanup",
+            "/api/demo/stress",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header("X-HostLens-Request", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{path} should return 403 when disabled"
+            );
+            let body = json_body(resp).await;
+            assert!(body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--enable-demo"));
+        }
+
+        // Explicitly enabled -> 200 OK
+        let cfg = HostLensConfig {
+            enable_demo_endpoints: true,
+            ..HostLensConfig::default()
+        };
+        let (_, app_enabled) = test_app_with_config(cfg);
+        for path in [
+            "/api/demo/simulate",
+            "/api/demo/cleanup",
+            "/api/demo/stress",
+        ] {
+            let resp = app_enabled
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header("X-HostLens-Request", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "{path} should return 200 when explicitly enabled"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_requires_one_time_ticket_and_rejects_url_api_token() {
+        let cfg = HostLensConfig {
+            api_token: Some("master-secret-token-2026".into()),
+            ..HostLensConfig::default()
+        };
+        let (_, app) = test_app_with_config(cfg);
+
+        // Passing main api_token in URL ?token= MUST be rejected (401)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events/stream?token=master-secret-token-2026")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Issuing SSE ticket without api_token -> 401
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/sse-ticket")
+                    .header("X-HostLens-Request", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Issuing SSE ticket with valid api_token + CSRF header -> 200 + 64-char hex ticket
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/sse-ticket")
+                    .header("X-HostLens-Request", "1")
+                    .header("X-API-Token", "master-secret-token-2026")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        let ticket = body["ticket"].as_str().expect("ticket string").to_string();
+        assert_eq!(ticket.len(), 64);
+        assert_eq!(body["expires_in_sec"], 30);
+
+        // First use of ?ticket= succeeds (200 text/event-stream)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/events/stream?ticket={ticket}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Reusing the exact same one-time ?ticket= MUST be rejected (401)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/events/stream?ticket={ticket}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Header X-API-Token on SSE still works
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events/stream")
+                    .header("X-API-Token", "master-secret-token-2026")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Expiry check on SseTicketStore directly
+        let short_store = crate::state::SseTicketStore::new(Duration::from_millis(15), 16);
+        let exp_ticket = short_store.issue().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!short_store.consume(&exp_ticket));
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limiter_triggers_429_and_respects_trust_proxy_headers() {
+        let cfg = HostLensConfig {
+            api_token: Some("valid-secret".into()),
+            trust_proxy_headers: false,
+            ..HostLensConfig::default()
+        };
+        let (_, app) = test_app_with_config(cfg);
+
+        // Even if attacker spoofs rotating X-Forwarded-For headers when trust_proxy_headers == false,
+        // all attempts share the real peer IP (127.0.0.1) and hit 429 on the 10th failure.
+        for i in 1..=9 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/nodes")
+                        .header("X-Forwarded-For", format!("203.0.113.{i}"))
+                        .header("X-API-Token", "wrong-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 10th failure -> 429 Too Many Requests with Retry-After header
+        let resp10 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .header("X-Forwarded-For", "203.0.113.10")
+                    .header("X-API-Token", "wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp10.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp10.headers().get(header::RETRY_AFTER).is_some());
+
+        // Subsequent request from the same peer is blocked immediately even with valid token
+        let resp11 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nodes")
+                    .header("X-API-Token", "valid-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp11.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp11.headers().get(header::RETRY_AFTER).is_some());
+
+        // Verify trust_proxy_headers=false ignores spoofed X-Forwarded-For in audit logs,
+        // while trust_proxy_headers=true honors a valid forwarded IP.
+        let (st_untrusted, app_untrusted) = test_app_with_config(HostLensConfig::default());
+        let resp = app_untrusted
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/security/scan")
+                    .header("X-HostLens-Request", "1")
+                    .header("X-Forwarded-For", "198.51.100.77")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let logs = st_untrusted.storage.list_audit_logs(None, None, 5).unwrap();
+        assert_eq!(logs[0].remote_addr, "127.0.0.1");
+
+        let (st_trusted, app_trusted) = test_app_with_config(HostLensConfig {
+            trust_proxy_headers: true,
+            ..HostLensConfig::default()
+        });
+        let resp = app_trusted
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/security/scan")
+                    .header("X-HostLens-Request", "1")
+                    .header("X-Forwarded-For", "198.51.100.77")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let logs = st_trusted.storage.list_audit_logs(None, None, 5).unwrap();
+        assert_eq!(logs[0].remote_addr, "198.51.100.77");
+    }
+
+    #[tokio::test]
+    async fn origin_csrf_body_limit_csp_headers_and_node_ingest_dos_protection() {
+        let (_, app) = test_app_with_config(HostLensConfig::default());
+
+        // 1. CSP & Permissions-Policy headers present on responses
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let csp = health_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(csp.contains("connect-src 'self'"));
+        assert!(health_resp.headers().get("permissions-policy").is_some());
+
+        // 2. Cross-origin Origin header rejected on write even with X-HostLens-Request: 1
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/security/scan")
+                    .header("X-HostLens-Request", "1")
+                    .header(header::HOST, "127.0.0.1:28090")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // Same-origin Origin header allowed on write
+        let good_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/security/scan")
+                    .header("X-HostLens-Request", "1")
+                    .header(header::HOST, "127.0.0.1:28090")
+                    .header(header::ORIGIN, "http://127.0.0.1:28090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_origin.status(), StatusCode::OK);
+
+        // 3. Global 2 MiB body limit rejects oversized payload with 413 Payload Too Large
+        let big_body = vec![b'a'; 2 * 1024 * 1024 + 64];
+        let oversized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/nodes/ingest")
+                    .header("X-HostLens-Request", "1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(big_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 4. PUT /api/settings/webhooks blocks SSRF literal private/metadata URLs
+        let ssrf_wh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings/webhooks")
+                    .header("X-HostLens-Request", "1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"webhooks":[{"id":"bad","name":"Meta","channel":"generic","url":"http://169.254.169.254/latest/meta-data/","enabled":true,"min_severity":"low","cooldown_sec":0}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ssrf_wh.status(), StatusCode::BAD_REQUEST);
+
+        // 5. ingest_node validates node_id regex and enforces 128 managed-node cap
+        let make_ingest = |nid: &str| AgentIngestPayload {
+            node: NodeSummary {
+                node_id: nid.into(),
+                hostname: nid.into(),
+                ip: "198.51.100.10".into(),
+                os: "Linux".into(),
+                kernel: "6.1".into(),
+                arch: "x86_64".into(),
+                agent_version: "2.0.1".into(),
+                mode: NodeMode::Agent,
+                status: NodeStatus::Online,
+                last_seen: now_unix(),
+                last_seen_at: now_iso(),
+                score: 100,
+                active_threats: 0,
+                rss_kb: 6000,
+                fim_watcher_active: true,
+            },
+            metrics: None,
+            security: None,
+            fim_events: Vec::new(),
+        };
+
+        for bad_id in ["", "..", "bad/node", "bad node", &"a".repeat(65)] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/nodes/ingest")
+                        .header("X-HostLens-Request", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&make_ingest(bad_id)).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "invalid node_id '{bad_id}' should return 400"
+            );
+        }
+
+        // Hub already has 1 local node; ingest 127 more unique remote nodes -> 128 total (all 200 OK)
+        for idx in 1..=127 {
+            let nid = format!("node-{idx:03}");
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/nodes/ingest")
+                        .header("X-HostLens-Request", "1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&make_ingest(&nid)).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "node {nid} should succeed");
+        }
+
+        // Updating an already-registered node still succeeds at cap
+        let existing_update = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/nodes/ingest")
+                    .header("X-HostLens-Request", "1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&make_ingest("node-001")).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(existing_update.status(), StatusCode::OK);
+
+        // 129th unique node MUST be rejected with 429 Too Many Requests
+        let overflow = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/nodes/ingest")
+                    .header("X-HostLens-Request", "1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&make_ingest("node-overflow-129")).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

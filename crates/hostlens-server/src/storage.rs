@@ -14,6 +14,8 @@ const MAX_SCANS_PER_NODE: i64 = 200;
 const MAX_AUDIT_LOGS: i64 = 2000;
 const NODE_DEGRADED_SECS: i64 = 90;
 const NODE_OFFLINE_SECS: i64 = 300;
+/// Maximum number of managed nodes allowed in SQLite to prevent unbounded table-flood DoS.
+pub const MAX_MANAGED_NODES: usize = 128;
 
 /// Thread-safe multi-node SQLite WAL persistence layer using bundled `rusqlite`.
 pub struct StorageManager {
@@ -184,6 +186,36 @@ impl StorageManager {
     /// Insert or update a managed node summary record.
     pub fn upsert_node(&self, node: &NodeSummary) -> Result<()> {
         let conn = self.conn.lock().expect("storage lock poisoned");
+        Self::upsert_node_inner(&conn, node)
+    }
+
+    /// Atomically insert or update a managed node while enforcing a maximum managed node cap.
+    /// Existing nodes can always update; brand-new nodes are rejected when `count >= max_nodes`.
+    /// Returns `Ok(true)` if the node was newly inserted, `Ok(false)` if updated, or `Err` if capped.
+    pub fn upsert_node_capped(
+        &self,
+        node: &NodeSummary,
+        max_nodes: usize,
+    ) -> Result<Result<bool, usize>> {
+        let conn = self.conn.lock().expect("storage lock poisoned");
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM nodes WHERE node_id = ?1",
+                params![node.node_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))?;
+            if (count.max(0) as usize) >= max_nodes {
+                return Ok(Err(max_nodes));
+            }
+        }
+        Self::upsert_node_inner(&conn, node)?;
+        Ok(Ok(exists.is_none()))
+    }
+
+    fn upsert_node_inner(conn: &Connection, node: &NodeSummary) -> Result<()> {
         let mode_str = node_mode_to_str(node.mode);
         let status_str = node_status_to_str(node.status);
         conn.execute(

@@ -35,6 +35,9 @@ mod tests {
         assert_eq!(cfg.bind_addr, "127.0.0.1:28090");
         assert_eq!(cfg.node_id, "local");
         assert!(cfg.effective_api_token().is_none());
+        assert!(!cfg.allow_private_webhooks);
+        assert!(!cfg.enable_demo_endpoints);
+        assert!(!cfg.trust_proxy_headers);
         assert!(cfg.monitored_endpoints.is_empty());
         assert_eq!(cfg.protected_users, vec!["root".to_string()]);
         assert_eq!(
@@ -51,6 +54,9 @@ mod tests {
         assert_eq!(cfg.bind_addr, "127.0.0.1:28090");
         assert_eq!(cfg.thresholds.ssh_fail_threshold, 5);
         assert!(cfg.enable_inotify_fim);
+        assert!(!cfg.allow_private_webhooks);
+        assert!(!cfg.enable_demo_endpoints);
+        assert!(!cfg.trust_proxy_headers);
         assert!(cfg.fim_paths.contains(&"/etc/passwd".to_string()));
     }
 

@@ -296,8 +296,9 @@ mod tests {
         unescape_mount_path, CpuJiffies,
     };
     use crate::remediate::{
-        execute_remediation, filter_clean_authorized_keys, has_path_traversal, is_protected_user,
-        is_valid_username, parse_valid_ipv4,
+        clean_authorized_keys_file_atomic, execute_remediation, filter_clean_authorized_keys,
+        has_path_traversal, is_kernel_thread_cmdline, is_protected_user, is_valid_username,
+        parse_valid_ipv4,
     };
     use crate::sandbox::{filter_log_removing_token, rewrite_file_preserving_inode};
     use hostlens_core::{DetectorStatus, ProcessNode, Severity};
@@ -911,5 +912,114 @@ hostlens_demo_backdoor:$6$demohash:19000:0:99999:7:::
         let stress = engine.stress_test(1).expect("stress");
         assert!(stress.ok);
         assert_eq!(stress.duration_sec, Some(1));
+    }
+
+    #[test]
+    fn kernel_thread_guard_and_atomic_ssh_key_cleanup() {
+        // Kernel thread detection: empty /proc/<pid>/cmdline -> true; normal userspace -> false
+        assert!(is_kernel_thread_cmdline(b""));
+        assert!(!is_kernel_thread_cmdline(b"/usr/bin/sleep\x0060\x00"));
+
+        // Atomic authorized_keys replacement leaves no temp files and preserves legitimate keys
+        let dir = tempdir().expect("tempdir");
+        let auth_keys = dir.path().join("authorized_keys");
+        let rules = RuleEngine::from_builtin().expect("builtin rules");
+        let initial = format!(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAValidKey ops@prod\n\
+             ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAFakeDemoKey {}\n",
+            ["hostlens-demo-", "untrusted"].concat()
+        );
+        fs::write(&auth_keys, &initial).expect("write authorized_keys");
+
+        let removed = clean_authorized_keys_file_atomic(&auth_keys, &rules).expect("atomic clean");
+        assert_eq!(removed, 1);
+
+        let after = fs::read_to_string(&auth_keys).expect("read cleaned keys");
+        assert!(after.contains("ops@prod"));
+        assert!(!after.contains("untrusted"));
+
+        // Ensure no leftover temporary files exist in the same directory
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["authorized_keys".to_string()]);
+    }
+
+    #[test]
+    fn fim_watcher_detects_atomic_rename_replacement() {
+        let dir = tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let sandbox_dir = dir.path().join("sandbox");
+
+        let cfg = HostLensConfig {
+            data_dir: data_dir.display().to_string(),
+            sandbox_dir: sandbox_dir.display().to_string(),
+            fim_paths: Vec::new(),
+            ..HostLensConfig::default()
+        };
+
+        let baseline =
+            init_fim_baseline(&cfg.data_dir, &cfg.sandbox_dir, &cfg.fim_paths).expect("init fim");
+        let (tx, mut rx) = broadcast::channel(32);
+        let active = Arc::new(AtomicBool::new(false));
+        let targets = collect_fim_targets(&cfg.fim_paths, &cfg.sandbox_dir);
+        let _handle = start_fim_watcher(
+            "local".to_string(),
+            &targets,
+            &baseline,
+            tx,
+            Arc::clone(&active),
+        )
+        .expect("start watcher");
+        assert!(active.load(Ordering::Relaxed));
+
+        let conf_path = sandbox_conf_path(&cfg.sandbox_dir);
+        let orig_hash = baseline[0].sha256.clone();
+
+        std::thread::sleep(Duration::from_millis(80));
+
+        // 1st atomic replacement (like vim / passwd / usermod writing temp file then rename)
+        let tmp1 = sandbox_dir.join(".critical_app.conf.tmp1");
+        fs::write(&tmp1, "allow_root_remote = true # atomic rename 1\n").expect("write tmp1");
+        fs::rename(&tmp1, &conf_path).expect("atomic rename 1");
+        let hash1 = sha256_file(&conf_path).expect("hash1");
+        assert_ne!(hash1, orig_hash);
+
+        let mut ev1 = None;
+        for _ in 0..40 {
+            if let Ok(ev) = rx.try_recv() {
+                if ev.actual_hash.as_deref() == Some(hash1.as_str()) {
+                    ev1 = Some(ev);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ev1 = ev1.expect("FIM watcher must catch first atomic rename replacement");
+        assert_eq!(ev1.severity, Severity::Critical);
+        assert_eq!(ev1.actual_hash.as_deref(), Some(hash1.as_str()));
+
+        // Wait past dedup window then perform a 2nd atomic replacement to confirm inode is not lost
+        std::thread::sleep(Duration::from_millis(200));
+        let tmp2 = sandbox_dir.join(".critical_app.conf.tmp2");
+        fs::write(&tmp2, "allow_root_remote = true # atomic rename 2\n").expect("write tmp2");
+        fs::rename(&tmp2, &conf_path).expect("atomic rename 2");
+        let hash2 = sha256_file(&conf_path).expect("hash2");
+        assert_ne!(hash2, hash1);
+
+        let mut ev2 = None;
+        for _ in 0..40 {
+            if let Ok(ev) = rx.try_recv() {
+                if ev.actual_hash.as_deref() == Some(hash2.as_str()) {
+                    ev2 = Some(ev);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ev2 = ev2.expect("FIM watcher must catch subsequent atomic rename replacements");
+        assert_eq!(ev2.actual_hash.as_deref(), Some(hash2.as_str()));
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -12,10 +13,212 @@ use tokio::sync::broadcast;
 use tracing::{info, warn};
 
 use crate::engine_bridge::HostEngine;
-use crate::storage::StorageManager;
+use crate::storage::{StorageManager, MAX_MANAGED_NODES};
 use crate::webhooks::{WebhookAlert, WebhookDispatcher};
 
 const SSE_CHANNEL_CAPACITY: usize = 128;
+pub const SSE_TICKET_TTL_SECS: u64 = 30;
+const MAX_ACTIVE_SSE_TICKETS: usize = 1024;
+pub const AUTH_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+pub const AUTH_RATE_LIMIT_MAX_FAILURES: usize = 10;
+const MAX_TRACKED_AUTH_IPS: usize = 4096;
+
+/// Typed errors for remote Agent ingestion so HTTP handlers can return exact status codes.
+#[derive(Debug)]
+pub enum IngestError {
+    InvalidNodeId(String),
+    NodeLimitReached(usize),
+    Storage(anyhow::Error),
+}
+
+impl std::fmt::Display for IngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidNodeId(msg) => write!(f, "{msg}"),
+            Self::NodeLimitReached(cap) => {
+                write!(f, "已达到 Hub 最大纳管节点数上限 ({cap})，拒绝接入新节点")
+            }
+            Self::Storage(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl From<anyhow::Error> for IngestError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Storage(err)
+    }
+}
+
+/// Strict validation of `node_id` matching `^[a-zA-Z0-9._-]{1,64}$` (and rejecting `.` / `..`).
+pub fn is_valid_node_id(node_id: &str) -> bool {
+    let len = node_id.len();
+    (1..=64).contains(&len)
+        && node_id != "."
+        && node_id != ".."
+        && node_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// In-memory store for short-lived, single-use SSE stream tickets (30s TTL, bounded size).
+pub struct SseTicketStore {
+    tickets: Mutex<HashMap<String, Instant>>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for SseTicketStore {
+    fn default() -> Self {
+        Self::new(
+            Duration::from_secs(SSE_TICKET_TTL_SECS),
+            MAX_ACTIVE_SSE_TICKETS,
+        )
+    }
+}
+
+impl SseTicketStore {
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            tickets: Mutex::new(HashMap::new()),
+            ttl,
+            max_entries,
+        }
+    }
+
+    /// Issue a fresh 256-bit cryptographically random hex ticket valid for `self.ttl`.
+    pub fn issue(&self) -> Result<String, String> {
+        let mut raw = [0u8; 32];
+        getrandom::getrandom(&mut raw)
+            .map_err(|e| format!("系统随机熵源不可用，无法签发 SSE 票据: {e}"))?;
+        let ticket = hex::encode(raw);
+        let now = Instant::now();
+
+        let mut map = self.tickets.lock().expect("sse ticket lock poisoned");
+        map.retain(|_, exp| *exp > now);
+        if map.len() >= self.max_entries {
+            return Err("活跃 SSE 票据数量达到上限，请稍后重试".to_string());
+        }
+        map.insert(ticket.clone(), now + self.ttl);
+        Ok(ticket)
+    }
+
+    /// Consume a ticket at most once. Returns `true` only if present and not expired.
+    pub fn consume(&self, ticket: &str) -> bool {
+        if ticket.is_empty() || ticket.len() > 128 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut map = self.tickets.lock().expect("sse ticket lock poisoned");
+        map.retain(|_, exp| *exp > now);
+        map.remove(ticket).is_some()
+    }
+}
+
+/// Sliding-window per-client-IP authentication failure rate limiter
+/// (10 failures within 60s -> HTTP 429 with `Retry-After`).
+pub struct AuthRateLimiter {
+    failures: Mutex<HashMap<String, VecDeque<Instant>>>,
+    window: Duration,
+    max_failures: usize,
+}
+
+impl Default for AuthRateLimiter {
+    fn default() -> Self {
+        Self::new(
+            Duration::from_secs(AUTH_RATE_LIMIT_WINDOW_SECS),
+            AUTH_RATE_LIMIT_MAX_FAILURES,
+        )
+    }
+}
+
+impl AuthRateLimiter {
+    pub fn new(window: Duration, max_failures: usize) -> Self {
+        Self {
+            failures: Mutex::new(HashMap::new()),
+            window,
+            max_failures,
+        }
+    }
+
+    /// Check whether `ip` is currently rate-limited; if so, return `Some(retry_after_secs)`.
+    pub fn check_blocked(&self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut map = self
+            .failures
+            .lock()
+            .expect("auth rate limiter lock poisoned");
+        let queue = map.get_mut(ip)?;
+        while let Some(&front) = queue.front() {
+            if now.duration_since(front) >= self.window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.is_empty() {
+            map.remove(ip);
+            return None;
+        }
+        if queue.len() >= self.max_failures {
+            let oldest = *queue.front().unwrap();
+            let remaining = self
+                .window
+                .saturating_sub(now.duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Some(remaining);
+        }
+        None
+    }
+
+    /// Record an authentication failure for `ip`. Returns `Some(retry_after_secs)` if the IP
+    /// has now reached the rate-limit threshold.
+    pub fn record_failure(&self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut map = self
+            .failures
+            .lock()
+            .expect("auth rate limiter lock poisoned");
+        if map.len() >= MAX_TRACKED_AUTH_IPS && !map.contains_key(ip) {
+            map.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) >= self.window {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+            // If still over cap under heavy distributed attack, drop an arbitrary stale bucket.
+            if map.len() >= MAX_TRACKED_AUTH_IPS {
+                if let Some(first_key) = map.keys().next().cloned() {
+                    map.remove(&first_key);
+                }
+            }
+        }
+
+        let queue = map.entry(ip.to_string()).or_default();
+        while let Some(&front) = queue.front() {
+            if now.duration_since(front) >= self.window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        queue.push_back(now);
+        if queue.len() >= self.max_failures {
+            let oldest = *queue.front().unwrap();
+            let remaining = self
+                .window
+                .saturating_sub(now.duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Some(remaining);
+        }
+        None
+    }
+}
 
 /// Shared application state for the HostLens Hub Axum server and background workers.
 pub struct AppState {
@@ -24,6 +227,8 @@ pub struct AppState {
     pub rules: Arc<RwLock<RuleEngine>>,
     pub engine: Arc<dyn HostEngine>,
     pub webhooks: Arc<WebhookDispatcher>,
+    pub sse_tickets: SseTicketStore,
+    pub auth_limiter: AuthRateLimiter,
     pub event_tx: broadcast::Sender<RealtimeEvent>,
     pub started_at: DateTime<Utc>,
     pub started_instant: Instant,
@@ -42,12 +247,17 @@ impl AppState {
         engine: Arc<dyn HostEngine>,
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
+        let allow_private_webhooks = config.allow_private_webhooks;
         Arc::new(Self {
             config,
             storage,
             rules,
             engine,
-            webhooks: Arc::new(WebhookDispatcher::new()),
+            webhooks: Arc::new(WebhookDispatcher::with_allow_private(
+                allow_private_webhooks,
+            )),
+            sse_tickets: SseTicketStore::default(),
+            auth_limiter: AuthRateLimiter::default(),
             event_tx,
             started_at: Utc::now(),
             started_instant: Instant::now(),
@@ -370,17 +580,12 @@ impl AppState {
         &self,
         mut payload: AgentIngestPayload,
         remote_addr: &str,
-    ) -> anyhow::Result<NodeSummary> {
-        let node_id = payload.node.node_id.trim().to_string();
-        if node_id.is_empty() {
-            anyhow::bail!("node.node_id 不能为空");
-        }
-        if node_id.len() > 64
-            || !node_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            anyhow::bail!("node_id 包含非法字符");
+    ) -> Result<NodeSummary, IngestError> {
+        let node_id = payload.node.node_id.clone();
+        if !is_valid_node_id(&node_id) {
+            return Err(IngestError::InvalidNodeId(
+                "node_id 格式非法，仅允许 ^[a-zA-Z0-9._-]{1,64}$".to_string(),
+            ));
         }
 
         payload.node.last_seen = now_unix();
@@ -399,8 +604,13 @@ impl AppState {
             }
         }
 
-        let is_new_node = self.storage.get_node(&node_id)?.is_none();
-        self.storage.upsert_node(&payload.node)?;
+        let is_new_node = match self
+            .storage
+            .upsert_node_capped(&payload.node, MAX_MANAGED_NODES)?
+        {
+            Ok(is_new) => is_new,
+            Err(cap) => return Err(IngestError::NodeLimitReached(cap)),
+        };
 
         if is_new_node {
             let _ = self.storage.add_audit_log(

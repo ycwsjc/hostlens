@@ -11,6 +11,14 @@ node_id: "local"
 # When set, clients must supply X-API-Token or Authorization: Bearer <token>.
 api_token: null
 
+# Security hardening defaults (all disabled by default in production)
+# Set to true only when intentionally targeting internal/private Webhook receivers
+allow_private_webhooks: false
+# Set to true (or pass `hostlens serve --enable-demo`) to expose `/api/demo/*` drill endpoints
+enable_demo_endpoints: false
+# Set to true ONLY when running behind a trusted reverse proxy that overwrites X-Forwarded-For
+trust_proxy_headers: false
+
 # Persistent state directory (SQLite WAL DB, FIM/SUID baselines, backups)
 data_dir: "/var/lib/hostlens"
 

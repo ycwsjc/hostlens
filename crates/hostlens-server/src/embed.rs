@@ -1,4 +1,6 @@
-use axum::http::{header, StatusCode, Uri};
+#[cfg(hostlens_embed_web)]
+use axum::http::header;
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;

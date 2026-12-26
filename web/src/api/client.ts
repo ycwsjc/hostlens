@@ -217,12 +217,11 @@ export function normalizeRuleSet(raw: unknown): RuleSetResponse {
   }
 }
 
-export function buildSseUrl(nodeId?: string): string {
+export function buildSseUrl(nodeId?: string, ticket?: string): string {
   const qs = new URLSearchParams()
   appendNodeId(qs, nodeId)
-  const token = getStoredApiToken()
-  if (token) {
-    qs.set('token', token)
+  if (ticket && ticket.trim()) {
+    qs.set('ticket', ticket.trim())
   }
   const q = qs.toString()
   return q ? `/api/events/stream?${q}` : '/api/events/stream'
@@ -266,6 +265,12 @@ export const api = {
     } catch {
       return { auth_required: false, authenticated: true }
     }
+  },
+
+  async issueSseTicket(): Promise<{ ticket: string; expires_in_sec: number }> {
+    return requestJson<{ ticket: string; expires_in_sec: number }>('/api/auth/sse-ticket', {
+      method: 'POST',
+    })
   },
 
   async getNodes(): Promise<NodeSummary[]> {

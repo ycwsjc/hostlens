@@ -45,6 +45,9 @@ enum Commands {
         /// Override persistent data directory for SQLite WAL & baselines
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Explicitly enable sandbox attack simulation and stress drill HTTP endpoints (`/api/demo/*`)
+        #[arg(long, default_value_t = false)]
+        enable_demo: bool,
     },
     /// Run lightweight remote node Agent pushing metrics, HIDS & inotify FIM to a Hub
     Agent {
@@ -115,7 +118,8 @@ async fn main() -> Result<()> {
             config,
             bind,
             data_dir,
-        } => run_serve(config.as_deref(), bind, data_dir).await,
+            enable_demo,
+        } => run_serve(config.as_deref(), bind, data_dir, enable_demo).await,
         Commands::Agent {
             hub,
             token,
@@ -158,6 +162,7 @@ async fn run_serve(
     config_path: Option<&Path>,
     bind_override: Option<String>,
     data_dir_override: Option<PathBuf>,
+    enable_demo: bool,
 ) -> Result<()> {
     let mut config = load_config(config_path)?;
     if let Some(bind) = bind_override.filter(|s| !s.trim().is_empty()) {
@@ -165,6 +170,9 @@ async fn run_serve(
     }
     if let Some(dir) = data_dir_override {
         config.data_dir = dir.to_string_lossy().into_owned();
+    }
+    if enable_demo {
+        config.enable_demo_endpoints = true;
     }
     config.validate()?;
 
@@ -200,6 +208,9 @@ async fn run_serve(
         rules = rule_count,
         embedded_web = embed::has_embedded_frontend(),
         auth_enabled = config.effective_api_token().is_some(),
+        demo_endpoints = config.enable_demo_endpoints,
+        allow_private_webhooks = config.allow_private_webhooks,
+        trust_proxy_headers = config.trust_proxy_headers,
         "HostLens v2 Hub listening"
     );
 

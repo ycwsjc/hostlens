@@ -143,6 +143,11 @@ pub fn parse_valid_ipv4(raw: &str) -> Result<Ipv4Addr, String> {
         .map_err(|_| format!("非法 IPv4 地址参数 ({raw})"))
 }
 
+/// Return `true` if `/proc/<pid>/cmdline` bytes represent a Linux kernel thread (empty cmdline).
+pub fn is_kernel_thread_cmdline(cmdline_bytes: &[u8]) -> bool {
+    cmdline_bytes.is_empty()
+}
+
 // ============================================================================
 // 1. block_ip / 2. unblock_ip
 // ============================================================================
@@ -345,6 +350,17 @@ fn action_kill_process(target: &str) -> (bool, String, String) {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
+        // Kernel threads have an empty /proc/<pid>/cmdline and must never be signalled.
+        if let Ok(cmdline_bytes) = fs::read(proc_dir.join("cmdline")) {
+            if is_kernel_thread_cmdline(&cmdline_bytes) {
+                return (
+                    false,
+                    format!("防误杀保护：禁止终止 Linux 内核线程 ({comm} / PID {pid})"),
+                    String::new(),
+                );
+            }
+        }
+
         if PROTECTED_PROCESS_COMMS.contains(&comm.as_str()) {
             return (
                 false,
@@ -491,36 +507,99 @@ pub fn filter_clean_authorized_keys(content: &str, rules: &RuleEngine) -> (Strin
     (out, removed)
 }
 
+/// Atomically rewrite an `authorized_keys` file by writing cleaned content to a sibling
+/// temporary file with `0600` permissions, flushing it, and replacing the target via `fs::rename`.
+/// Never truncates the destination in place, preventing accidental SSH lockout on partial writes.
+pub fn clean_authorized_keys_file_atomic(
+    auth_keys: &Path,
+    rules: &RuleEngine,
+) -> Result<usize, String> {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let content = fs::read_to_string(auth_keys)
+        .map_err(|err| format!("无法读取 {}: {err}", auth_keys.display()))?;
+    let (cleaned, removed) = filter_clean_authorized_keys(&content, rules);
+
+    let parent = auth_keys
+        .parent()
+        .ok_or_else(|| format!("无效的密钥文件路径: {}", auth_keys.display()))?;
+    let file_name = auth_keys
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("authorized_keys");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.hostlens.tmp.{}.{}",
+        std::process::id(),
+        nanos
+    ));
+
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts
+            .open(&tmp_path)
+            .map_err(|err| format!("创建临时密钥文件失败: {err}"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+                .map_err(|err| format!("设置临时密钥文件 0600 权限失败: {err}"))?;
+        }
+
+        tmp_file
+            .write_all(cleaned.as_bytes())
+            .map_err(|err| format!("写入临时密钥文件失败: {err}"))?;
+        let _ = tmp_file.sync_all();
+        drop(tmp_file);
+
+        fs::rename(&tmp_path, auth_keys)
+            .map_err(|err| format!("原子替换 {} 失败: {err}", auth_keys.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(auth_keys, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(removed)
+}
+
 fn action_clean_backdoor_sshkey(rules: &RuleEngine) -> (bool, String, String) {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::PermissionsExt;
-
         let auth_keys = Path::new("/root/.ssh/authorized_keys");
         if !auth_keys.exists() {
             return (true, "未发现可疑公钥文件".to_string(), String::new());
         }
-        let Ok(content) = fs::read_to_string(auth_keys) else {
-            return (
-                false,
-                "无法读取 /root/.ssh/authorized_keys".to_string(),
-                String::new(),
-            );
-        };
-        let (cleaned, removed) = filter_clean_authorized_keys(&content, rules);
-        if let Err(err) = fs::write(auth_keys, cleaned) {
-            return (
-                false,
-                format!("写回 /root/.ssh/authorized_keys 失败: {err}"),
-                String::new(),
-            );
+        match clean_authorized_keys_file_atomic(auth_keys, rules) {
+            Ok(removed) => (
+                true,
+                format!(
+                    "已通过原子替换从 /root/.ssh/authorized_keys 清除 {removed} 条可疑公钥并加固权限为 0600"
+                ),
+                "hostlens::clean_backdoor_sshkey_atomic(/root/.ssh/authorized_keys, 0600)"
+                    .to_string(),
+            ),
+            Err(err) => (false, err, String::new()),
         }
-        let _ = fs::set_permissions(auth_keys, fs::Permissions::from_mode(0o600));
-        (
-            true,
-            format!("已从 /root/.ssh/authorized_keys 清除 {removed} 条可疑公钥并加固权限为 600"),
-            "hostlens::clean_backdoor_sshkey(/root/.ssh/authorized_keys, 0600)".to_string(),
-        )
     }
 
     #[cfg(not(target_os = "linux"))]

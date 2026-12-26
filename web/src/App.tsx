@@ -143,6 +143,7 @@ function HostLensShell({ themeMode, onToggleTheme }: HostLensShellProps) {
 
   const [apiToken, setApiToken] = useState<string>(() => getStoredApiToken())
   const [authRequired, setAuthRequired] = useState(false)
+  const [authChecked, setAuthChecked] = useState(false)
   const [tokenModalOpen, setTokenModalOpen] = useState(false)
   const [authEpoch, setAuthEpoch] = useState(0)
 
@@ -245,6 +246,7 @@ function HostLensShell({ themeMode, onToggleTheme }: HostLensShellProps) {
         setHealth(h)
         const needAuth = Boolean(auth.auth_required || h.auth_required)
         setAuthRequired(needAuth)
+        setAuthChecked(true)
         if (needAuth && !auth.authenticated && !getStoredApiToken()) {
           setTokenModalOpen(true)
           return
@@ -277,124 +279,173 @@ function HostLensShell({ themeMode, onToggleTheme }: HostLensShellProps) {
     })()
   }, [authEpoch, loadNodeData, notify])
 
-  // 单例原生 SSE 长连接（支持 metrics_update / security_update / fim_realtime_alert / node_update）
+  // 单例原生 SSE 长连接（通过一次性短期 ticket 鉴权，严禁在 URL 中传输主 api_token）
   useEffect(() => {
-    const es = new EventSource(buildSseUrl())
-
-    es.addEventListener('connected', () => {
-      setSseConnected(true)
-    })
-
-    es.addEventListener('heartbeat', () => {
-      setSseConnected(true)
-    })
-
-    es.addEventListener('metrics_update', (ev) => {
-      try {
-        const latest = normalizeMetricSnapshot(JSON.parse((ev as MessageEvent).data))
-        const eventNodeId = latest.node_id || 'local'
-        if (eventNodeId !== selectedNodeRef.current) return
-
-        setMetric(latest)
-
-        const rssKb = latest.collector_rss_kb ?? latest.self_rss_kb
-        if (typeof rssKb === 'number' && rssKb > 0) {
-          setHealth((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  rss_kb: rssKb,
-                  rss_mb: Number((rssKb / 1024).toFixed(2)),
-                }
-              : prev
-          )
-        }
-
-        const rk = rangeKeyRef.current
-        if (rk !== 'custom') {
-          const span = RANGE_SECONDS[rk] ?? 3600
-          const point = snapshotToHistoryPoint(latest)
-          setHistory((prev) => {
-            if (!prev) return prev
-            const cutoff = latest.timestamp - span
-            const existing = prev.points
-            if (existing.length > 0 && existing[existing.length - 1].ts === point.ts) {
-              return prev
-            }
-            const nextPoints = [...existing, point].filter((p) => p.ts >= cutoff)
-            return {
-              ...prev,
-              end_ts: latest.timestamp,
-              start_ts: cutoff,
-              last_ts: latest.timestamp,
-              first_ts: prev.first_ts ?? latest.timestamp,
-              total_stored: prev.total_stored + 1,
-              points: nextPoints,
-            }
-          })
-        }
-      } catch {
-        // ignore malformed payload
-      }
-    })
-
-    es.addEventListener('security_update', (ev) => {
-      try {
-        const unwrapped = unwrapSsePayload<
-          | { changed?: boolean; trigger?: string; node_id?: string; scan?: SecurityScanResult }
-          | SecurityScanResult
-        >(JSON.parse((ev as MessageEvent).data))
-        const nextScan =
-          unwrapped && typeof unwrapped === 'object' && 'scan' in unwrapped && unwrapped.scan
-            ? unwrapped.scan
-            : (unwrapped as SecurityScanResult)
-        const eventNodeId =
-          (unwrapped && typeof unwrapped === 'object' && 'node_id' in unwrapped && unwrapped.node_id) ||
-          nextScan.node_id ||
-          'local'
-
-        void loadNodes()
-        if (eventNodeId !== selectedNodeRef.current) return
-
-        setScan(nextScan)
-        void loadAudit(auditCategoryRef.current, selectedNodeRef.current)
-        if (nextScan.total_findings > 0) {
-          setLiveAlertDismissed(false)
-        }
-      } catch {
-        // ignore malformed payload
-      }
-    })
-
-    es.addEventListener('fim_realtime_alert', (ev) => {
-      try {
-        const parsed = normalizeFimEvent(JSON.parse((ev as MessageEvent).data))
-        if (!parsed) return
-        if (parsed.node_id && parsed.node_id !== selectedNodeRef.current) return
-        setFimEvents((prev) => [parsed, ...prev.filter((item) => item.id !== parsed.id)].slice(0, 12))
-        setLiveAlertDismissed(false)
-        notify(
-          `inotify 实时告警：${parsed.path}（${parsed.event_kind}，耗时 ${parsed.detect_ms} ms）`,
-          'error'
-        )
-        void loadAudit(auditCategoryRef.current, selectedNodeRef.current)
-      } catch {
-        // ignore malformed payload
-      }
-    })
-
-    es.addEventListener('node_update', () => {
-      void loadNodes()
-    })
-
-    es.onerror = () => {
+    if (!authChecked) return
+    const storedToken = getStoredApiToken()
+    if (authRequired && !storedToken) {
       setSseConnected(false)
+      return
     }
+
+    let cancelled = false
+    let es: EventSource | null = null
+    let reconnectTimer: number | null = null
+
+    const attachHandlers = (source: EventSource) => {
+      source.addEventListener('connected', () => {
+        setSseConnected(true)
+      })
+
+      source.addEventListener('heartbeat', () => {
+        setSseConnected(true)
+      })
+
+      source.addEventListener('metrics_update', (ev) => {
+        try {
+          const latest = normalizeMetricSnapshot(JSON.parse((ev as MessageEvent).data))
+          const eventNodeId = latest.node_id || 'local'
+          if (eventNodeId !== selectedNodeRef.current) return
+
+          setMetric(latest)
+
+          const rssKb = latest.collector_rss_kb ?? latest.self_rss_kb
+          if (typeof rssKb === 'number' && rssKb > 0) {
+            setHealth((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    rss_kb: rssKb,
+                    rss_mb: Number((rssKb / 1024).toFixed(2)),
+                  }
+                : prev
+            )
+          }
+
+          const rk = rangeKeyRef.current
+          if (rk !== 'custom') {
+            const span = RANGE_SECONDS[rk] ?? 3600
+            const point = snapshotToHistoryPoint(latest)
+            setHistory((prev) => {
+              if (!prev) return prev
+              const cutoff = latest.timestamp - span
+              const existing = prev.points
+              if (existing.length > 0 && existing[existing.length - 1].ts === point.ts) {
+                return prev
+              }
+              const nextPoints = [...existing, point].filter((p) => p.ts >= cutoff)
+              return {
+                ...prev,
+                end_ts: latest.timestamp,
+                start_ts: cutoff,
+                last_ts: latest.timestamp,
+                first_ts: prev.first_ts ?? latest.timestamp,
+                total_stored: prev.total_stored + 1,
+                points: nextPoints,
+              }
+            })
+          }
+        } catch {
+          // ignore malformed payload
+        }
+      })
+
+      source.addEventListener('security_update', (ev) => {
+        try {
+          const unwrapped = unwrapSsePayload<
+            | { changed?: boolean; trigger?: string; node_id?: string; scan?: SecurityScanResult }
+            | SecurityScanResult
+          >(JSON.parse((ev as MessageEvent).data))
+          const nextScan =
+            unwrapped && typeof unwrapped === 'object' && 'scan' in unwrapped && unwrapped.scan
+              ? unwrapped.scan
+              : (unwrapped as SecurityScanResult)
+          const eventNodeId =
+            (unwrapped && typeof unwrapped === 'object' && 'node_id' in unwrapped && unwrapped.node_id) ||
+            nextScan.node_id ||
+            'local'
+
+          void loadNodes()
+          if (eventNodeId !== selectedNodeRef.current) return
+
+          setScan(nextScan)
+          void loadAudit(auditCategoryRef.current, selectedNodeRef.current)
+          if (nextScan.total_findings > 0) {
+            setLiveAlertDismissed(false)
+          }
+        } catch {
+          // ignore malformed payload
+        }
+      })
+
+      source.addEventListener('fim_realtime_alert', (ev) => {
+        try {
+          const parsed = normalizeFimEvent(JSON.parse((ev as MessageEvent).data))
+          if (!parsed) return
+          if (parsed.node_id && parsed.node_id !== selectedNodeRef.current) return
+          setFimEvents((prev) => [parsed, ...prev.filter((item) => item.id !== parsed.id)].slice(0, 12))
+          setLiveAlertDismissed(false)
+          notify(
+            `inotify 实时告警：${parsed.path}（${parsed.event_kind}，耗时 ${parsed.detect_ms} ms）`,
+            'error'
+          )
+          void loadAudit(auditCategoryRef.current, selectedNodeRef.current)
+        } catch {
+          // ignore malformed payload
+        }
+      })
+
+      source.addEventListener('node_update', () => {
+        void loadNodes()
+      })
+
+      source.onerror = () => {
+        setSseConnected(false)
+        source.close()
+        if (!cancelled && reconnectTimer === null) {
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null
+            void connectSse()
+          }, 3000)
+        }
+      }
+    }
+
+    const connectSse = async () => {
+      if (cancelled) return
+      let url = buildSseUrl()
+      if (authRequired || getStoredApiToken()) {
+        try {
+          const { ticket } = await api.issueSseTicket()
+          if (cancelled) return
+          url = buildSseUrl(undefined, ticket)
+        } catch {
+          setSseConnected(false)
+          if (!cancelled && reconnectTimer === null) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null
+              void connectSse()
+            }, 4000)
+          }
+          return
+        }
+      }
+      if (cancelled) return
+      es?.close()
+      es = new EventSource(url)
+      attachHandlers(es)
+    }
+
+    void connectSse()
 
     return () => {
-      es.close()
+      cancelled = true
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer)
+      }
+      es?.close()
     }
-  }, [authEpoch, loadAudit, loadNodes, notify])
+  }, [authChecked, authEpoch, authRequired, loadAudit, loadNodes, notify])
 
   // Ctrl+Shift+D 快捷唤出安全测试控制台
   useEffect(() => {
